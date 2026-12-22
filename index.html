@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XR Konfigurator</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#111}
+canvas{touch-action:none}
+#xr-controls{
+  position:fixed;left:50%;bottom:max(16px, env(safe-area-inset-bottom));
+  transform:translateX(-50%);display:flex;flex-direction:row;align-items:center;
+  justify-content:center;gap:12px;width:max-content;max-width:calc(100vw - 24px);
+  z-index:1000;
+}
+#xr-controls .webxr-button{
+  position:static!important;left:auto!important;right:auto!important;bottom:auto!important;
+  margin:0!important;width:112px;min-width:0!important;box-sizing:border-box;
+  white-space:nowrap;font:600 13px Arial,sans-serif;
+}
+#dbg{position:fixed;top:0;left:0;right:0;z-index:2000;font:12px monospace;color:#fff;background:rgba(0,0,0,.65);padding:4px 6px;pointer-events:none;white-space:pre-wrap}
+#dbg:empty{display:none}
+</style>
+<script type="importmap">
+{"imports":{
+ "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+ "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="dbg"></div>
+<script>
+// Diagnose-Anzeige (zum Ausblenden: Zeile mit <div id="dbg"> und dieses Script entfernen)
+const dbg = document.getElementById('dbg');
+window.log = m => { dbg.textContent += m + '\n'; };
+addEventListener('error', e => log('FEHLER: ' + e.message + ' (Zeile ' + e.lineno + ')'));
+addEventListener('unhandledrejection', e => log('FEHLER: ' + ((e.reason && e.reason.message) || e.reason)));
+setTimeout(() => { if (!window.__started) log('App nicht gestartet: three.js konnte nicht von cdn.jsdelivr.net geladen werden (Internet/Blocker?) oder ein Script-Fehler trat auf.'); }, 4000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+window.__started = true;
+log(isSecureContext ? 'Sichere Verbindung: ok' : 'KEIN HTTPS/localhost: WebXR funktioniert so nicht');
+
+const BG = 0x1b2430;
+let isAR = false, hitSource = null, moving = false, dragging = false, lastController = null;
+const items = [];                         // alle platzierten Möbelstücke
+let selected = null;                      // aktuell ausgewähltes Möbelstück
+const defaults = { color: 0x8b5a2b, preset: 'Holz' };   // Wahl für neue Möbelstücke
+
+// ---------- Renderer, Szene, Kamera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BG);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 50);
+camera.position.set(2.4, 1.8, 3.4);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0.3, 0.6, 0);
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(2, 4, 2);
+scene.add(sun);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const showroom = new THREE.Group();       // Boden nur in VR / Desktop
+showroom.add(new THREE.Mesh(new THREE.CircleGeometry(4, 64).rotateX(-Math.PI / 2),
+  new THREE.MeshStandardMaterial({ color: 0x2a3442 })));
+const grid = new THREE.GridHelper(8, 16, 0x556677, 0x3a4658); grid.position.y = 0.001;
+showroom.add(grid);
+scene.add(showroom);
+
+// ---------- Materialien (Texturen werden im Code erzeugt) ----------
+function tex(draw, size = 256) {
+  const c = document.createElement('canvas'); c.width = c.height = size; draw(c.getContext('2d'), size);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const woodTex = tex((g, s) => {
+  g.fillStyle = '#e0e0e0'; g.fillRect(0, 0, s, s);
+  for (let y = 0; y < s; y += 2) {
+    g.strokeStyle = `rgba(0,0,0,${0.06 + Math.random() * 0.25})`; g.beginPath();
+    for (let x = 0; x <= s; x += 8) g.lineTo(x, y + Math.sin(x * 0.05 + y * 0.3) * 3);
+    g.stroke();
+  }
+});
+const weaveTex = tex((g, s) => {
+  for (let i = 0; i < s; i += 8) for (let j = 0; j < s; j += 8) {
+    g.fillStyle = ((i + j) / 8) % 2 ? '#eee' : '#222'; g.fillRect(i, j, 8, 8);
+  }
+}, 128);
+weaveTex.repeat.set(6, 6);
+const presets = {
+  Holz:    { r: 0.7,  m: 0, cc: 0, map: woodTex },
+  Metall:  { r: 0.22, m: 1, cc: 0 },
+  Stoff:   { r: 1,    m: 0, cc: 0, bump: weaveTex, bs: 2 },
+  Plastik: { r: 0.2,  m: 0, cc: 1 },
+};
+function styleItem(it) {
+  const d = it.userData, p = presets[d.preset], m = d.mat;
+  m.color.setHex(d.color); m.roughness = p.r; m.metalness = p.m; m.clearcoat = p.cc;
+  m.map = p.map || null; m.bumpMap = p.bump || null; m.bumpScale = p.bs || 0; m.needsUpdate = true;
+}
+
+// ---------- Möbel (aus einfachen Formen); jedes Stück hat sein eigenes Material ----------
+const lampMat = new THREE.MeshStandardMaterial({ color: 0xfff1c9, emissive: 0xffd27a, emissiveIntensity: 0.8, side: THREE.DoubleSide });
+function sofa(w, box) {                  // Sessel (w = 0.8) und 2er-Sofa (w = 1.6)
+  const n = w > 1 ? 2 : 1, inner = w - 0.24, cw = inner / n - 0.01;
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.06, 0.1, 0.06, sx * (w / 2 - 0.06), 0.05, sz * 0.34);
+  box(w, 0.25, 0.8, 0, 0.225, 0);
+  for (let i = 0; i < n; i++) box(cw, 0.12, 0.64, -inner / 2 + (i + 0.5) * inner / n, 0.41, 0.04);
+  box(w, 0.5, 0.15, 0, 0.6, -0.325);
+  for (const sx of [-1, 1]) box(0.12, 0.3, 0.65, sx * (w / 2 - 0.06), 0.5, 0.075);
+}
+const furniture = {
+  Stuhl:  { w: 0.45, build: ({ box }) => {
+    box(0.45, 0.05, 0.45, 0, 0.45, 0); box(0.45, 0.5, 0.04, 0, 0.72, -0.205);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.05, 0.43, 0.05, sx * 0.19, 0.215, sz * 0.19); } },
+  Tisch:  { w: 1.2, build: ({ box }) => {
+    box(1.2, 0.05, 0.7, 0, 0.725, 0);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.06, 0.7, 0.06, sx * 0.54, 0.35, sz * 0.29); } },
+  Sessel: { w: 0.8, build: ({ box }) => sofa(0.8, box) },
+  Sofa:   { w: 1.6, build: ({ box }) => sofa(1.6, box) },
+  Lampe:  { w: 0.4, build: ({ cyl }) => {
+    cyl(0.18, 0.18, 0.03, 0, 0.015, 0); cyl(0.015, 0.015, 1.5, 0, 0.765, 0);
+    cyl(0.1, 0.17, 0.25, 0, 1.55, 0, lampMat, true); } },
+};
+function makeItem(type) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshPhysicalMaterial();
+  g.userData = { isItem: true, type, mat, color: defaults.color, preset: defaults.preset };
+  const add = (geo, m, x, y, z) => { const me = new THREE.Mesh(geo, m); me.position.set(x, y, z); g.add(me); };
+  const box = (w, h, d, x, y, z) => add(new THREE.BoxGeometry(w, h, d), mat, x, y, z);
+  const cyl = (rt, rb, h, x, y, z, m = mat, open = false) => add(new THREE.CylinderGeometry(rt, rb, h, 32, 1, open), m, x, y, z);
+  furniture[type].build({ box, cyl });
+  styleItem(g);
+  return g;
+}
+
+// Auswahl-Ring unter dem gewählten Möbelstück
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffd34d, side: THREE.DoubleSide }));
+ring.position.y = 0.01;
+function select(it) {
+  selected = it;
+  if (it) { it.add(ring); ring.scale.setScalar(furniture[it.userData.type].w / 2 + 0.12); }
+  else ring.removeFromParent();
+  refresh();
+}
+function disposeItem(it) {
+  it.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+  it.userData.mat.dispose();
+}
+function removeSelected() {
+  const it = selected; if (!it) return;
+  select(null); moving = false;
+  scene.remove(it); disposeItem(it); items.splice(items.indexOf(it), 1); refresh();
+}
+function clearAll() {
+  select(null); moving = false;
+  items.forEach(it => { scene.remove(it); disposeItem(it); }); items.length = 0;
+}
+
+// ---------- Eingabe-Hilfen ----------
+const ray = new THREE.Raycaster(), tmpM = new THREE.Matrix4(), tmpV = new THREE.Vector3();
+const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+function rayFromController(c) {
+  tmpM.identity().extractRotation(c.matrixWorld);
+  ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  ray.ray.direction.set(0, 0, -1).applyMatrix4(tmpM);
+}
+function rayFromPointer(e) {
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+}
+function pickItem() {
+  const h = ray.intersectObjects(items, true)[0]; if (!h) return null;
+  let o = h.object; while (o && !o.userData.isItem) o = o.parent; return o;
+}
+const inXR = () => renderer.xr.isPresenting;
+function startMove() { if (selected && inXR()) moving = true; refresh(); }   // Desktop: Ziehen mit der Maus
+
+function spawn(type) {
+  const it = makeItem(type); items.push(it); scene.add(it); select(it);
+  if (isAR) it.visible = false;                         // erscheint, sobald der Boden erkannt ist
+  else if (inXR()) {                                    // VR: 1,5 m vor dir
+    const e = renderer.xr.getCamera().matrixWorld;
+    const f = new THREE.Vector3(0, 0, -1).transformDirection(e); f.y = 0; f.normalize();
+    tmpV.setFromMatrixPosition(e); it.position.set(tmpV.x + f.x * 1.5, 0, tmpV.z + f.z * 1.5);
+  } else {                                              // Desktop: Boden in Bildmitte
+    ray.setFromCamera(new THREE.Vector2(0, 0), camera);
+    if (ray.ray.intersectPlane(floorPlane, tmpV)) it.position.set(tmpV.x, 0, tmpV.z);
+  }
+  startMove();
+}
+function setColor(c) { defaults.color = c; if (selected) { selected.userData.color = c; styleItem(selected); } refresh(); }
+function setPreset(n) { defaults.preset = n; if (selected) { selected.userData.preset = n; styleItem(selected); } refresh(); }
+
+// ---------- Konfigurator-Menü ----------
+const buttons = [], panel = new THREE.Group();
+function label(text, w, h, size = 72) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = Math.round(512 * h / w);
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.font = `bold ${size}px Arial`;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, c.width / 2, c.height / 2);
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true }));
+}
+function makeBtn(text, x, y, w, action, size = 80) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.06, 0.01), new THREE.MeshBasicMaterial({ color: 0x3a4a60 }));
+  m.position.set(x, y, 0.01);
+  const l = label(text, w - 0.01, 0.05, size); l.position.z = 0.006; m.add(l);
+  m.userData.action = action; panel.add(m); buttons.push(m); return m;
+}
+const bg = new THREE.Mesh(new THREE.PlaneGeometry(0.66, 0.54),
+  new THREE.MeshBasicMaterial({ color: 0x1c2533, transparent: true, opacity: 0.92 }));
+panel.add(bg);
+const title = label('Konfigurator', 0.4, 0.07); title.position.set(0, 0.22, 0.005); panel.add(title);
+
+const furnBtns = Object.keys(furniture).map((n, i) => {
+  const b = makeBtn(n, (i - 2) * 0.125, 0.14, 0.12, () => spawn(n)); b.userData.name = n; return b;
+});
+const swatches = [0x8b5a2b, 0xc0392b, 0x2980b9, 0x27ae60, 0xeeeeee].map((col, i) => {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.01, 32).rotateX(Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: col }));
+  m.position.set((i - 2) * 0.1, 0.04, 0.01);
+  m.userData.action = () => setColor(col); m.userData.color = col;
+  panel.add(m); buttons.push(m); return m;
+});
+const matButtons = Object.keys(presets).map((n, i) => {
+  const b = makeBtn(n, (i - 1.5) * 0.13, -0.06, 0.12, () => setPreset(n)); b.userData.name = n; return b;
+});
+const moveBtn = makeBtn('Verschieben', -0.2, -0.16, 0.19, () => startMove(), 54);
+makeBtn('Drehen', 0, -0.16, 0.19, () => { if (selected) selected.rotation.y += Math.PI / 6; }, 54);
+makeBtn('Löschen', 0.2, -0.16, 0.19, () => removeSelected(), 54);
+const uiHits = [...buttons, bg];          // auch der Hintergrund fängt Tipps ab
+
+function refresh() {
+  const d = selected ? selected.userData : defaults;
+  swatches.forEach(s => s.scale.setScalar(d.color === s.userData.color ? 1.3 : 1));
+  matButtons.forEach(b => b.material.color.setHex(b.userData.name === d.preset ? 0x2b6cb0 : 0x3a4a60));
+  furnBtns.forEach(b => b.material.color.setHex(selected && selected.userData.type === b.userData.name ? 0x2b6cb0 : 0x3a4a60));
+  moveBtn.material.color.setHex(moving ? 0xd69e2e : 0x3a4a60);
+}
+scene.add(panel);
+
+// Menü schaut dich immer an und folgt dir (VR/AR: Lazy-Follow, Desktop: fest am Bildschirm)
+const camPos = new THREE.Vector3(), fwd = new THREE.Vector3(), up = new THREE.Vector3(), tgt = new THREE.Vector3();
+let panelSnap = true, lastT = 0;
+function updatePanel(dt) {
+  if (inXR()) {
+    const e = renderer.xr.getCamera().matrixWorld;
+    camPos.setFromMatrixPosition(e); fwd.set(0, 0, -1).transformDirection(e);
+    if (isAR) { up.set(0, 1, 0).transformDirection(e); tgt.copy(camPos).addScaledVector(fwd, 0.8).addScaledVector(up, -0.28); }
+    else { fwd.y = 0; fwd.normalize(); tgt.set(camPos.x + fwd.x, camPos.y - 0.35, camPos.z + fwd.z); }
+    if (panelSnap) panel.position.copy(tgt); else panel.position.lerp(tgt, 1 - Math.exp(-4 * dt));
+    panelSnap = false;
+    panel.lookAt(camPos);
+  } else {
+    panel.position.copy(camera.position).add(tmpV.set(0.45, -0.12, -1.1).applyQuaternion(camera.quaternion));
+    panel.quaternion.copy(camera.quaternion);
+  }
+}
+
+// ---------- Reticle (AR-Platzierung) ----------
+const reticle = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.15, 32).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffffff }));
+reticle.matrixAutoUpdate = false; reticle.visible = false;
+scene.add(reticle);
+
+// ---------- Eingabe: Controller / Touch (XR) ----------
+function pickUI() {
+  const h = ray.intersectObjects(uiHits, false)[0]; if (!h) return false;
+  if (h.object.userData.action) h.object.userData.action();
+  return true;
+}
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]),
+    new THREE.LineBasicMaterial({ color: 0xffffff }));
+  line.scale.z = 3; c.add(line);
+  c.addEventListener('select', () => {
+    lastController = c; rayFromController(c);
+    if (pickUI()) return;
+    if (moving) { moving = false; refresh(); return; }       // Tippen setzt das Möbelstück ab
+    const it = pickItem(); select(it);                        // Möbelstück antippen = auswählen + verschieben
+    if (it) startMove();
+  });
+  scene.add(c);
+}
+
+// ---------- Eingabe: Maus (Desktop) ----------
+const dom = renderer.domElement;
+dom.addEventListener('pointerdown', e => {
+  if (inXR() || e.button !== 0) return;
+  rayFromPointer(e);
+  if (pickUI()) return;
+  const it = pickItem(); select(it);
+  if (it) { dragging = true; controls.enabled = false; dom.setPointerCapture(e.pointerId); }
+}, true);
+dom.addEventListener('pointermove', e => {
+  if (!dragging || !selected) return;
+  rayFromPointer(e);
+  if (ray.ray.intersectPlane(floorPlane, tmpV)) selected.position.set(tmpV.x, 0, tmpV.z);
+});
+dom.addEventListener('pointerup', () => { dragging = false; controls.enabled = !inXR(); });
+
+// ---------- Session-Handling: VR vs. AR ----------
+renderer.xr.addEventListener('sessionstart', async () => {
+  const s = renderer.xr.getSession();
+  isAR = s.environmentBlendMode !== 'opaque';
+  log('Session gestartet: ' + (isAR ? 'AR' : 'VR'));
+  controls.enabled = false; dragging = false; panelSnap = true;
+  showroom.visible = !isAR;
+  scene.background = isAR ? null : new THREE.Color(BG);
+  panel.scale.setScalar(isAR ? 0.7 : 1);
+  if (isAR) clearAll(); else select(null);
+  if (isAR) {
+    try { hitSource = await s.requestHitTestSource({ space: await s.requestReferenceSpace('viewer') }); }
+    catch (err) { log('Hit-Test nicht verfügbar: ' + err.message); }
+  }
+});
+renderer.xr.addEventListener('sessionend', () => {
+  const wasAR = isAR;
+  isAR = false; hitSource = null; moving = false; reticle.visible = false;
+  controls.enabled = true; showroom.visible = true; scene.background = new THREE.Color(BG);
+  panel.scale.setScalar(1);
+  if (wasAR) clearAll();
+  if (!items.length) spawn('Stuhl'); else select(null);
+});
+
+// ---------- Buttons ----------
+const vr = VRButton.createButton(renderer);
+const ar = ARButton.createButton(renderer, { requiredFeatures: ['hit-test'] });
+
+// Beide XR-Schaltflächen liegen in einer gemeinsamen, responsiven Leiste.
+// So können die Standard-Positionierungen der Three.js-Buttons nicht kollidieren.
+const xrControls = document.createElement('div');
+xrControls.id = 'xr-controls';
+xrControls.append(vr, ar);
+document.body.appendChild(xrControls);
+
+if (!isSecureContext) {
+  log('WebXR benötigt HTTPS oder localhost. Bitte diese Seite über eine sichere Verbindung öffnen.');
+}
+if (navigator.xr) {
+  for (const mode of ['immersive-ar', 'immersive-vr']) {
+    navigator.xr.isSessionSupported(mode)
+      .then(supported => {
+        log(mode + ': ' + (supported ? 'unterstützt' : 'auf diesem Gerät/Browser nicht unterstützt'));
+      })
+      .catch(error => log(mode + ': Prüfung fehlgeschlagen: ' + error.message));
+  }
+} else {
+  log('WebXR ist in diesem Browser nicht verfügbar. Bitte einen WebXR-fähigen Browser verwenden.');
+}
+
+// ---------- Start & Loop ----------
+spawn('Stuhl');
+renderer.setAnimationLoop((t, frame) => {
+  const dt = Math.min((t - lastT) / 1000, 0.1); lastT = t;
+  if (frame && isAR && hitSource) {               // AR: ausgewähltes Möbelstück folgt dem Boden-Treffer
+    const r = frame.getHitTestResults(hitSource);
+    reticle.visible = r.length > 0 && moving;
+    if (r.length) {
+      reticle.matrix.fromArray(r[0].getPose(renderer.xr.getReferenceSpace()).transform.matrix);
+      if (moving && selected) { selected.position.setFromMatrixPosition(reticle.matrix); selected.visible = true; }
+    }
+  }
+  if (inXR() && !isAR && moving && selected && lastController) {   // VR: Ray trifft den Boden
+    rayFromController(lastController);
+    if (ray.ray.intersectPlane(floorPlane, tmpV)) selected.position.set(tmpV.x, 0, tmpV.z);
+  }
+  updatePanel(dt);
+  renderer.render(scene, camera);
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
